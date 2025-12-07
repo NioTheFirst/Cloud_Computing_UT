@@ -1,0 +1,80 @@
+package edu.cs.utexas.HadoopEx;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Calendar;
+import java.io.IOException;
+import java.text.ParseException;
+import java.util.StringTokenizer;
+
+import org.apache.hadoop.io.IntWritable;
+import org.apache.hadoop.io.Text;
+import org.apache.hadoop.mapreduce.Mapper;
+
+public class WordCountMapper extends Mapper<Object, Text, Text, IntWritable> {
+
+	// Create a counter and initialize with 1
+	private final IntWritable counter = new IntWritable(1);
+	// Create a hadoop text object to store words
+	private Text word = new Text();
+
+	// Mapper for task 1
+	public void map(Object key, Text value, Context context) 
+			throws IOException, InterruptedException {
+		
+		try {
+			String[] fields = value.toString().split(",");
+			//boolean hasError = false;
+			if (fields.length != 17) {
+				return;
+			}
+			// gps coors
+			String tripTime = fields[4];
+			String pickupLon = fields[6];
+			String pickupLat = fields[7];
+			String dropoffLon = fields[8];
+			String dropoffLat = fields[9];
+			
+			// Check for GPS errors (zeros or empty)
+			boolean hasError = false;
+			/*if (pickupLon.equals("0.000000") || pickupLon.equals("0.0") || pickupLon.isEmpty() ||
+				pickupLat.equals("0.000000") || pickupLat.equals("0.0") || pickupLat.isEmpty() ||
+				dropoffLon.equals("0.000000") || dropoffLon.equals("0.0") || dropoffLon.isEmpty() ||
+				dropoffLat.equals("0.000000") || dropoffLat.equals("0.0") || dropoffLat.isEmpty()) {
+				hasError = true;
+			}*/
+			try {
+				double pLon = Double.parseDouble(pickupLon);
+				double pLat = Double.parseDouble(pickupLat);
+				double dLon = Double.parseDouble(dropoffLon);
+				double dLat = Double.parseDouble(dropoffLat);
+				double tTime = 1; //Double.parseDouble(tripTime);
+				if (pLon == 0.0 || pLat == 0.0 || dLon == 0.0 || dLat == 0.0 || tTime == 0.0) {
+					hasError = true;
+				}
+
+			} catch (NumberFormatException e) {
+				hasError = true;
+			}
+			
+			// Only process if there's an error
+			if (hasError) {
+				// Extract hour from pickup datetime (field 2)
+				String pickupDateTime = fields[2];
+				SimpleDateFormat dateFormat = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+				Date pickupDate = dateFormat.parse(pickupDateTime);
+				Calendar cal = Calendar.getInstance();
+				cal.setTime(pickupDate);
+				int hourOfDay = cal.get(Calendar.HOUR_OF_DAY) + 1; // Convert to 1-24
+				word.set(String.format("%02d", hourOfDay));
+				context.write(word, counter);
+			}
+		} catch (IOException e) {
+			return;
+		} catch (InterruptedException e) {
+			return;
+		} catch (ParseException e) {
+			return;
+		}
+	}
+}

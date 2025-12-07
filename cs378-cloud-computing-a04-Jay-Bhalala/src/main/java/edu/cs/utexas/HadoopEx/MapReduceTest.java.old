@@ -1,0 +1,468 @@
+package edu.cs.utexas.HadoopEx;
+
+import java.io.IOException;
+import java.util.Comparator;
+import java.util.PriorityQueue;
+import java.util.Date;
+import java.util.Calendar;
+import java.io.IOException;
+import java.text.ParseException;
+import java.util.StringTokenizer;
+
+import org.apache.log4j.Logger;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.io.Text;
+import org.apache.hadoop.mapreduce.Job;
+import org.apache.hadoop.mapreduce.Mapper;
+import org.apache.hadoop.mapreduce.Reducer;
+import org.apache.hadoop.mapreduce.lib.input.FileInputFormat;
+import org.apache.hadoop.mapreduce.lib.input.TextInputFormat;
+import org.apache.hadoop.mapreduce.lib.output.FileOutputFormat;
+import org.apache.hadoop.mapreduce.lib.output.TextOutputFormat;
+
+public class MapReduceTest {
+
+    // task 2
+
+    // Mapper: input CSV line -> (medallion, "err,total")
+    public static class Map extends Mapper<Object, Text, Text, Text> {
+        private final Text taxi = new Text();
+        private final Text pair = new Text(); // "err,total"
+
+        private Logger logger = Logger.getLogger(Map.class);
+
+        // assignment 5 cleanup helper
+        private static boolean dataCleanup(String[] fields) {
+            try {
+                double secs = Double.parseDouble(fields[4].trim());
+                double mins = secs / 60.0;
+                double dist = Double.parseDouble(fields[5].trim());
+                double fare = Double.parseDouble(fields[11].trim());
+                double tolls = Double.parseDouble(fields[15].trim());
+                if (mins < 2.0 || mins > 60.0)
+                    return false;
+                if (fare < 3.0 || fare > 200.0)
+                    return false;
+                if (dist < 1.0 || dist > 50.0)
+                    return false;
+                if (tolls < 3.0)
+                    return false;
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        /*0EC22AAF491A8BD91F279350C2B010FD , 7 7 8 C92B26AE78A9EBDF96B49C67E4007
+,2013 −01 −01 ,00:01:00 ,2013 −01 −01
+0 0 : 0 3 : 0 0 , 1 2 0 , 0 . 7 1 , − 7 3 . 9 7 3 1 4 5 , 4 0 . 7 5 2 8 2 7 , − 7 3 . 9 6 5 8 9 7 7 3 . 9 6 5 8 9 7 , 4 0 . 7 6 0 4 4 5 ,CSH
+, 4 . 0 0 , 0 . 5 0 , 0 . 5 0 , 0 . 0 0 , 0 . 0 0 , 5 . 0 0
+Note: The dataset is a real-world dataset. It may contain many entries that are wrongly recorded. You
+should first clean up your data before you work on it. You can remove all lines that are wrongly formatted.
+You can integrate the data clean-up process on the top of your application.
+The following error cases may be present in this dataset:
+• The data line is not correctly formatted, e.g., sometimes it does not contain 16 commas signs as you
+would expect.
+• You expect to read a float or integer number but in the specific index position you get a string. It can
+not covert the string to a float number.
+
+        */
+        public boolean validateLine(String line) {
+            // Basic validation: check if line has at least 17 fields
+            String[] fields = line.split(",", -1);
+            if (fields.length < 17) return false;
+            //4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16 are numeric (int/double)
+            int[] numericFields = {4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16};
+            for (int idx : numericFields) {
+                String val = fields[idx].trim();
+                if (val.isEmpty()) return false;
+                try {
+                    Double.parseDouble(val);
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        protected void map(Object key, Text value, Context context) throws IOException, InterruptedException {
+            try {
+                // Keep empty fields
+                //String[] f = value.toString().split(",", -1);
+                //if (f.length < 17) return;
+                if (!validateLine(value.toString())) return;
+                String [] f = value.toString().split(",", -1);
+
+                // taxi id (medallion)
+                String medallion = f[0].trim();
+                if (medallion.isEmpty()) return;
+
+                // GPS coords at 6,7 (pickup) and 8,9 (dropoff) also 4 trip time
+                boolean err = isZeroOrEmpty(f[4]) || isZeroOrEmpty(f[6]) || isZeroOrEmpty(f[7]) || isZeroOrEmpty(f[8]) || isZeroOrEmpty(f[9]);
+
+                // Also is date valid? f[2] pickup datetime
+                String dateStr = f[2].trim();
+                if (dateStr.isEmpty()) {
+                    err = true;
+                } else {
+                    try {
+                        String fmt = "yyyy-MM-dd HH:mm:ss";
+                        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat(fmt);
+                        sdf.setLenient(false);
+                        Date d = sdf.parse(dateStr);
+                        // if parse succeeds, date is valid
+                    } catch (ParseException e) {
+                        //logger.info("Invalid date: " + dateStr);
+                        err = true;
+                    }
+                }
+
+
+                taxi.set(medallion);
+                pair.set((err ? "1" : "0") + ",1");
+                context.write(taxi, pair);
+
+            } catch (Exception ignored) {
+                // drop malformed lines silently
+            }
+        }
+
+        private boolean isZeroOrEmpty(String s) {
+            if (s == null) return true;
+            s = s.trim();
+            if (s.isEmpty()) return true;
+            try {
+                return Math.abs(Double.parseDouble(s)) == 0.0;
+            } catch (NumberFormatException e) {
+                return true;
+            }
+        }
+    }
+
+    // Reducer: sum err and total -> (medallion, fraction)
+    public static class Reduce extends Reducer<Text, Text, Text, Text> {
+        @Override
+        protected void reduce(Text key, Iterable<Text> values, Context context) throws IOException, InterruptedException {
+            long err = 0, tot = 0;
+            for (Text t : values) {
+                String v = t.toString();
+                int comma = v.indexOf(',');
+                if (comma < 0) continue;
+                long e = safeParseLong(v.substring(0, comma));
+                long c = safeParseLong(v.substring(comma + 1));
+                err += e;
+                tot += c;
+            }
+            if (tot > 0) {
+                double frac = (double) err / (double) tot;
+                context.write(key, new Text(Double.toString(frac))); // "medallion \t fraction"
+            }
+        }
+
+        private long safeParseLong(String s) {
+            try { return Long.parseLong(s.trim()); } catch (Exception e) { return 0L; }
+        }
+    }
+
+    // Mapper with local top-5 via cleanup()
+    public static class Top5Map extends Mapper<Object, Text, Text, Text> {
+        private static class Entry {
+            final String id; final double frac;
+            Entry(String id, double frac) { this.id = id; this.frac = frac; }
+        }
+
+        private final PriorityQueue<Entry> pq =
+                new PriorityQueue<>(5, Comparator.comparingDouble(e -> e.frac)); // min-heap
+
+        private final Text outK = new Text();
+        private final Text outV = new Text();
+
+        @Override
+        protected void map(Object key, Text value, Context ctx) {
+            String line = value.toString();
+            int tab = line.indexOf('\t');
+            if (tab <= 0) return;
+            String id = line.substring(0, tab).trim();
+            String fracStr = line.substring(tab + 1).trim();
+            try {
+                double frac = Double.parseDouble(fracStr);
+                pq.offer(new Entry(id, frac));
+                if (pq.size() > 5) pq.poll();
+            } catch (NumberFormatException ignored) {}
+        }
+
+        @Override
+        protected void cleanup(Context ctx) throws IOException, InterruptedException {
+            while (!pq.isEmpty()) {
+                Entry e = pq.poll(); // smallest first — order doesn't matter per spec
+                outK.set(e.id);
+                outV.set(Double.toString(e.frac));
+                ctx.write(outK, outV);
+            }
+        }
+    }
+
+    // Reducer merges mapper top-5s into a single global top-5 (unordered output allowed)
+    public static class Top5Reduce extends Reducer<Text, Text, Text, Text> {
+        private static class Entry {
+            final String id; final double frac;
+            Entry(String id, double frac) { this.id = id; this.frac = frac; }
+        }
+
+        private final PriorityQueue<Entry> pq =
+                new PriorityQueue<>(5, Comparator.comparingDouble(e -> e.frac)); // min-heap
+
+        @Override
+        protected void reduce(Text key, Iterable<Text> values, Context ctx) {
+            for (Text v : values) {
+                try {
+                    double frac = Double.parseDouble(v.toString());
+                    pq.offer(new Entry(key.toString(), frac));
+                    if (pq.size() > 5) pq.poll();
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+
+        @Override
+        protected void cleanup(Context ctx) throws IOException, InterruptedException {
+            while (!pq.isEmpty()) {
+                Entry e = pq.poll();
+                ctx.write(new Text(e.id), new Text(Double.toString(e.frac)));
+            }
+        }
+    }
+
+    // task 3
+
+    // Mapper: CSV -> (medallion, "dist,mins")
+    public static class MapT3 extends Mapper<Object, Text, Text, Text> {
+        private final Text taxi = new Text();
+        private final Text pair = new Text();
+
+        private Logger logger = Logger.getLogger(MapT3.class);
+
+        /*0EC22AAF491A8BD91F279350C2B010FD , 7 7 8 C92B26AE78A9EBDF96B49C67E4007
+,2013 −01 −01 ,00:01:00 ,2013 −01 −01
+0 0 : 0 3 : 0 0 , 1 2 0 , 0 . 7 1 , − 7 3 . 9 7 3 1 4 5 , 4 0 . 7 5 2 8 2 7 , − 7 3 . 9 6 5 8 9 7 7 3 . 9 6 5 8 9 7 , 4 0 . 7 6 0 4 4 5 ,CSH
+, 4 . 0 0 , 0 . 5 0 , 0 . 5 0 , 0 . 0 0 , 0 . 0 0 , 5 . 0 0
+Note: The dataset is a real-world dataset. It may contain many entries that are wrongly recorded. You
+should first clean up your data before you work on it. You can remove all lines that are wrongly formatted.
+You can integrate the data clean-up process on the top of your application.
+The following error cases may be present in this dataset:
+• The data line is not correctly formatted, e.g., sometimes it does not contain 16 commas signs as you
+would expect.
+• You expect to read a float or integer number but in the specific index position you get a string. It can
+not covert the string to a float number.
+
+        */
+        public boolean validateLine(String line) {
+            // Basic validation: check if line has at least 17 fields
+            String[] fields = line.split(",", -1);
+            if (fields.length < 17) return false;
+            //4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16 are numeric (int/double)
+            int[] numericFields = {4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16};
+            for (int idx : numericFields) {
+                String val = fields[idx].trim();
+                if (val.isEmpty()) return false;
+                try {
+                    Double.parseDouble(val);
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        protected void map(Object key, Text value, Context ctx) throws IOException, InterruptedException {
+            try {
+                //String[] f = value.toString().split(",", -1);
+                //if (f.length < 17) return;
+                if (!validateLine(value.toString())) return;
+                String [] f = value.toString().split(",", -1);
+
+                String medallion = f[0].trim();
+                if (medallion.isEmpty()) return;
+
+                String secsStr = f[4].trim(); // trip time in secs
+                String distStr = f[5].trim(); // trip distance in miles
+                if (secsStr.isEmpty() || distStr.isEmpty()) return;
+
+                long secs = Long.parseLong(secsStr);
+                double dist = Double.parseDouble(distStr);
+                if (secs <= 0 || dist <= 0.0) return;
+
+                double mins = secs / 60.0;
+                taxi.set(medallion);
+                pair.set(dist + "," + mins);
+
+                //logger.info("MapT3 emitting: " + medallion + " -> " + pair.toString() + " (from line: " + value.toString() + ")");
+                if (dist > 100.0) {
+                    logger.info("Unusually long trip distance: " + dist + " miles, medallion: " + medallion);
+                }
+                ctx.write(taxi, pair);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    // Reducer: sum totals -> (medallion, avgMilesPerMinute)
+    public static class ReduceT3 extends Reducer<Text, Text, Text, Text> {
+        @Override
+        protected void reduce(Text key, Iterable<Text> values, Context ctx) throws IOException, InterruptedException {
+            double totalDist = 0.0, totalMins = 0.0;
+            for (Text t : values) {
+                String v = t.toString();
+                int c = v.indexOf(',');
+                if (c < 0) continue;
+                try {
+                    totalDist += Double.parseDouble(v.substring(0, c));
+                    totalMins += Double.parseDouble(v.substring(c + 1));
+                } catch (NumberFormatException ignored) {}
+            }
+            if (totalMins > 0.0) {
+                double avg = totalDist / totalMins; // miles per minute
+                ctx.write(key, new Text(Double.toString(avg)));
+            }
+        }
+    }
+
+    // Mapper with local top-10 via cleanup()
+    public static class Top10MapT3 extends Mapper<Object, Text, Text, Text> {
+        private static class Entry { final String id; final double val; Entry(String i, double v){id=i;val=v;} }
+        private final PriorityQueue<Entry> pq =
+                new PriorityQueue<>(10, Comparator.comparingDouble(e -> e.val)); // min-heap
+        private final Text outK = new Text(), outV = new Text();
+
+        @Override
+        protected void map(Object k, Text value, Context ctx) {
+            String line = value.toString();
+            int tab = line.indexOf('\t');
+            if (tab <= 0) return;
+            String id = line.substring(0, tab).trim();
+            String avgStr = line.substring(tab + 1).trim();
+            try {
+                double val = Double.parseDouble(avgStr);
+                pq.offer(new Entry(id, val));
+                if (pq.size() > 10) pq.poll();
+            } catch (NumberFormatException ignored) {}
+        }
+
+        @Override
+        protected void cleanup(Context ctx) throws IOException, InterruptedException {
+            while (!pq.isEmpty()) {
+                Entry e = pq.poll();
+                outK.set(e.id); outV.set(Double.toString(e.val));
+                ctx.write(outK, outV);
+            }
+        }
+    }
+
+    // Reducer merges mapper top-10s into a single global top-10
+    public static class Top10ReduceT3 extends Reducer<Text, Text, Text, Text> {
+        private static class Entry { final String id; final double val; Entry(String i, double v){id=i;val=v;} }
+        private final PriorityQueue<Entry> pq =
+                new PriorityQueue<>(10, Comparator.comparingDouble(e -> e.val)); // min-heap
+
+        @Override
+        protected void reduce(Text key, Iterable<Text> values, Context ctx) {
+            for (Text v : values) {
+                try {
+                    double val = Double.parseDouble(v.toString());
+                    pq.offer(new Entry(key.toString(), val));
+                    if (pq.size() > 10) pq.poll();
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+
+        @Override
+        protected void cleanup(Context ctx) throws IOException, InterruptedException {
+            while (!pq.isEmpty()) {
+                Entry e = pq.poll();
+                ctx.write(new Text(e.id), new Text(Double.toString(e.val)));
+            }
+        }
+    }
+
+    // driver
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 2) {
+            System.err.println("Usage: MapReduceTest <input> <output_base> [task3]");
+            System.exit(2);
+        }
+
+        //This is bad, but I don't wanna fix it lol
+        boolean runTask3 = (args.length >= 3) && "task3".equalsIgnoreCase(args[2]);
+        Configuration conf = new Configuration();
+
+        Path in  = new Path(args[0]);
+        Path tmp = new Path(args[1] + "_tmp");
+        Path out = new Path(args[1]);
+
+        if (!runTask3) {
+            // task 2
+            Job job1 = Job.getInstance(conf, "Task2-ErrorFractionPerTaxi");
+            job1.setJarByClass(MapReduceTest.class);
+            job1.setMapperClass(MapReduceTest.Map.class);
+            job1.setReducerClass(MapReduceTest.Reduce.class);
+            job1.setMapOutputKeyClass(Text.class);
+            job1.setMapOutputValueClass(Text.class);
+            job1.setOutputKeyClass(Text.class);
+            job1.setOutputValueClass(Text.class);
+            job1.setInputFormatClass(TextInputFormat.class);
+            job1.setOutputFormatClass(TextOutputFormat.class);
+            FileInputFormat.addInputPath(job1, in);
+            FileOutputFormat.setOutputPath(job1, tmp);
+            if (!job1.waitForCompletion(true)) System.exit(1);
+
+            Job job2 = Job.getInstance(conf, "Task2-Top5ErrorFractions");
+            job2.setJarByClass(MapReduceTest.class);
+            job2.setMapperClass(MapReduceTest.Top5Map.class);
+            job2.setReducerClass(MapReduceTest.Top5Reduce.class);
+            job2.setMapOutputKeyClass(Text.class);
+            job2.setMapOutputValueClass(Text.class);
+            job2.setOutputKeyClass(Text.class);
+            job2.setOutputValueClass(Text.class);
+            job2.setNumReduceTasks(1);
+            job2.setInputFormatClass(TextInputFormat.class);
+            job2.setOutputFormatClass(TextOutputFormat.class);
+            FileInputFormat.addInputPath(job2, tmp);
+            FileOutputFormat.setOutputPath(job2, out);
+            System.exit(job2.waitForCompletion(true) ? 0 : 1);
+
+        } else {
+            // task 3
+            Job job1 = Job.getInstance(conf, "Task3-AvgMilesPerMinute-PerTaxi");
+            job1.setJarByClass(MapReduceTest.class);
+            job1.setMapperClass(MapReduceTest.MapT3.class);
+            job1.setReducerClass(MapReduceTest.ReduceT3.class);
+            job1.setMapOutputKeyClass(Text.class);
+            job1.setMapOutputValueClass(Text.class);
+            job1.setOutputKeyClass(Text.class);
+            job1.setOutputValueClass(Text.class);
+            job1.setInputFormatClass(TextInputFormat.class);
+            job1.setOutputFormatClass(TextOutputFormat.class);
+            FileInputFormat.addInputPath(job1, in);
+            FileOutputFormat.setOutputPath(job1, tmp);
+            if (!job1.waitForCompletion(true)) System.exit(1);
+
+            Job job2 = Job.getInstance(conf, "Task3-Top10-FastestTaxis");
+            job2.setJarByClass(MapReduceTest.class);
+            job2.setMapperClass(MapReduceTest.Top10MapT3.class);
+            job2.setReducerClass(MapReduceTest.Top10ReduceT3.class);
+            job2.setMapOutputKeyClass(Text.class);
+            job2.setMapOutputValueClass(Text.class);
+            job2.setOutputKeyClass(Text.class);
+            job2.setOutputValueClass(Text.class);
+            job2.setNumReduceTasks(1);
+            job2.setInputFormatClass(TextInputFormat.class);
+            job2.setOutputFormatClass(TextOutputFormat.class);
+            FileInputFormat.addInputPath(job2, tmp);
+            FileOutputFormat.setOutputPath(job2, out);
+            System.exit(job2.waitForCompletion(true) ? 0 : 1);
+        }
+    }
+}
